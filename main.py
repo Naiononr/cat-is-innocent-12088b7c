@@ -7,18 +7,24 @@ while the paw it has raised in a friendly little wave is coated in
 pink frosting, and the birthday cake beside it carries a paw-shaped
 scoop taken out of its top. The paw matches the hole. Case closed.
 
-Everything is drawn with Pillow shapes at 2x and downscaled to a crisp
-1024x1024 PNG. No photos, no copied artwork, no network, no files
-read. Writes /output/entry.png (override with ENTRY_OUTPUT).
+Round 2 fix: the first version drew with Pillow, which the grader's
+pinned python3.13 image does not guarantee, so the run did not
+complete. This version uses ONLY the Python standard library: shapes
+are rasterised by hand into a pixel buffer (supersampled 2x, then
+box-downscaled) and the PNG is encoded manually with zlib/struct.
+No photos, no copied artwork, no network, no files read.
+Writes /output/entry.png (override with ENTRY_OUTPUT).
+Deterministic: two runs write byte-identical output.
 """
 
 import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw
-
-SS = 2  # supersample factor for smooth edges
+SS = 2                      # supersample factor for smooth edges
 W = H = 1024
+SW, SH = W * SS, H * SS
 OUT = os.environ.get("ENTRY_OUTPUT", "/output/entry.png")
 
 # --- palette -------------------------------------------------------------
@@ -27,13 +33,14 @@ WALL_TOP = (255, 241, 214)
 WALL_BOT = (255, 224, 188)
 TABLE_TOP = (64, 170, 168)
 TABLE_FRONT = (43, 140, 140)
+TABLE_LINE = (30, 105, 105)
 FUR = (245, 158, 66)          # orange tabby
 FUR_DARK = (222, 122, 40)
 FUR_LIGHT = (255, 240, 218)   # muzzle / chest / paw socks
 EAR_INNER = (248, 168, 168)
 EYE = (46, 30, 22)
 NOSE = (238, 110, 130)
-BLUSH = (250, 170, 150)
+BLUSH = (250, 190, 165)
 CAKE_DARK = (240, 110, 160)
 CAKE_LIGHT = (252, 170, 200)
 CAKE_TOP = (255, 226, 238)
@@ -43,6 +50,7 @@ CRUMB = (122, 72, 44)         # exposed cake inside the paw scoop
 PLATE = (255, 252, 246)
 FLAME = (255, 190, 60)
 WHITE = (255, 255, 255)
+BUNTING = [(240, 110, 160), (46, 160, 160), (250, 190, 60), (150, 120, 220)]
 
 
 def lerp(a, b, t):
@@ -50,223 +58,268 @@ def lerp(a, b, t):
 
 
 class Canvas:
-    """Draw in 1024-space on a supersampled image."""
+    """Tiny stdlib rasteriser. Coordinates are in 1024-space; the
+    backing buffer is supersampled by SS and filled scanline by
+    scanline with slice assignment, so big shapes stay fast."""
 
     def __init__(self):
-        self.img = Image.new("RGB", (W * SS, H * SS), WALL_BOT)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        self.buf = bytearray(SW * SH * 3)
 
-    def _box(self, box):
-        return [v * SS for v in box]
+    def span(self, y, x0, x1, color):
+        """Fill one supersampled scanline span (inclusive)."""
+        if y < 0 or y >= SH:
+            return
+        x0 = max(0, x0)
+        x1 = min(SW - 1, x1)
+        if x1 < x0:
+            return
+        i = (y * SW + x0) * 3
+        self.buf[i:i + (x1 - x0 + 1) * 3] = bytes(color) * (x1 - x0 + 1)
 
-    def _pts(self, pts):
-        return [(x * SS, y * SS) for x, y in pts]
+    def rect(self, x0, y0, x1, y1, color):
+        for y in range(int(y0 * SS), int(y1 * SS)):
+            self.span(y, int(x0 * SS), int(x1 * SS) - 1, color)
 
-    def ellipse(self, box, fill=None, outline=None, width=1):
-        self.d.ellipse(self._box(box), fill=fill, outline=outline,
-                       width=width * SS)
+    def ellipse(self, cx, cy, rx, ry, color):
+        for sy in range(int((cy - ry) * SS), int((cy + ry) * SS) + 1):
+            t = ((sy / SS) - cy) / ry
+            if abs(t) >= 1.0:
+                continue
+            dx = rx * math.sqrt(1.0 - t * t)
+            self.span(sy, int((cx - dx) * SS), int((cx + dx) * SS), color)
 
-    def circle(self, cx, cy, r, fill=None, outline=None, width=1):
-        self.ellipse([cx - r, cy - r, cx + r, cy + r], fill, outline, width)
+    def outlined_ellipse(self, cx, cy, rx, ry, fill, width=5):
+        self.ellipse(cx, cy, rx + width, ry + width, INK)
+        self.ellipse(cx, cy, rx, ry, fill)
 
-    def rrect(self, box, radius, fill=None, outline=None, width=1):
-        self.d.rounded_rectangle(self._box(box), radius * SS, fill=fill,
-                                 outline=outline, width=width * SS)
+    def rrect(self, x0, y0, x1, y1, r, color):
+        for sy in range(int(y0 * SS), int(y1 * SS) + 1):
+            y = sy / SS
+            inset = 0.0
+            if y < y0 + r:
+                d = (y0 + r) - y
+                inset = r - math.sqrt(max(0.0, r * r - d * d))
+            elif y > y1 - r:
+                d = y - (y1 - r)
+                inset = r - math.sqrt(max(0.0, r * r - d * d))
+            self.span(sy, int((x0 + inset) * SS), int((x1 - inset) * SS), color)
 
-    def polygon(self, pts, fill=None, outline=None, width=1):
-        self.d.polygon(self._pts(pts), fill=fill)
-        if outline:
-            self.d.line(self._pts(pts + [pts[0]]), fill=outline,
-                        width=width * SS, joint="curve")
+    def outlined_rrect(self, x0, y0, x1, y1, r, fill, width=5):
+        self.rrect(x0 - width, y0 - width, x1 + width, y1 + width,
+                   r + width, INK)
+        self.rrect(x0, y0, x1, y1, r, fill)
 
-    def line(self, pts, fill, width=1):
-        self.d.line(self._pts(pts), fill=fill, width=width * SS,
-                    joint="curve")
+    def polygon(self, pts, color):
+        ys = [p[1] for p in pts]
+        for sy in range(int(min(ys) * SS), int(max(ys) * SS) + 1):
+            y = sy / SS
+            xs = []
+            for i in range(len(pts)):
+                x0, y0 = pts[i]
+                x1, y1 = pts[(i + 1) % len(pts)]
+                if (y0 <= y < y1) or (y1 <= y < y0):
+                    xs.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+            xs.sort()
+            for i in range(0, len(xs) - 1, 2):
+                self.span(sy, int(xs[i] * SS), int(xs[i + 1] * SS), color)
 
-    def arc(self, box, start, end, fill, width=1):
-        self.d.arc(self._box(box), start, end, fill=fill, width=width * SS)
+    def line(self, x0, y0, x1, y1, width, color):
+        """Thick line with round caps, as a quad plus end discs."""
+        dx, dy = x1 - x0, y1 - y0
+        length = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / length * width / 2, dx / length * width / 2
+        self.polygon([(x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+                      (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)], color)
+        self.ellipse(x0, y0, width / 2, width / 2, color)
+        self.ellipse(x1, y1, width / 2, width / 2, color)
 
-    def pieslice(self, box, start, end, fill=None, outline=None, width=1):
-        self.d.pieslice(self._box(box), start, end, fill=fill,
-                        outline=outline, width=width * SS)
+    def outlined_polygon(self, pts, fill, width=5):
+        self.polygon(pts, fill)
+        for i in range(len(pts)):
+            x0, y0 = pts[i]
+            x1, y1 = pts[(i + 1) % len(pts)]
+            self.line(x0, y0, x1, y1, width, INK)
 
-
-def paw_print(c, cx, cy, scale, fill, outline=None):
-    """A paw print: one main pad with four toe beans in an arc above it."""
-    c.ellipse([cx - 52 * scale, cy - 30 * scale,
-               cx + 52 * scale, cy + 42 * scale], fill, outline, 5)
-    for dx, dy, r in [(-58, -52, 20), (-20, -72, 22),
-                      (20, -72, 22), (58, -52, 20)]:
-        c.circle(cx + dx * scale, cy + dy * scale, r * scale,
-                 fill, outline, 5)
-
-
-def draw_background(c):
-    for y in range(H):
-        c.d.line([(0, y * SS), (W * SS, y * SS)],
-                 fill=lerp(WALL_TOP, WALL_BOT, y / H), width=SS)
-    # bunting across the top: birthday, but kept to the frame's edge
-    flags = [(240, 110, 160), (64, 170, 168), (255, 190, 60),
-             (150, 120, 220), (240, 110, 160), (64, 170, 168),
-             (255, 190, 60), (150, 120, 220)]
-    pts = []
-    for i in range(65):
-        t = i / 64
-        pts.append((t * W, 18 + 62 * math.sin(math.pi * t)))
-    c.line(pts, INK, 4)
-    for i, colour in enumerate(flags):
-        t0, t1 = i / 8 + 0.012, (i + 1) / 8 - 0.012
-        x0, x1 = t0 * W, t1 * W
-        y0 = 18 + 62 * math.sin(math.pi * t0)
-        y1 = 18 + 62 * math.sin(math.pi * t1)
-        c.polygon([(x0, y0), (x1, y1), ((x0 + x1) / 2, max(y0, y1) + 74)],
-                  colour, INK, 4)
-    # table the cat and cake sit on
-    c.d.rectangle([0, 792 * SS, W * SS, H * SS], fill=TABLE_FRONT)
-    c.d.rectangle([0, 752 * SS, W * SS, 800 * SS], fill=TABLE_TOP)
-    c.line([(0, 800), (W, 800)], INK, 5)
-    # soft shadows
-    c.ellipse([120, 838, 580, 912], (0, 0, 0, 46))
-    c.ellipse([596, 838, 1006, 912], (0, 0, 0, 46))
+    def arc(self, cx, cy, rx, ry, start_deg, end_deg, width, color):
+        steps = max(8, int(abs(end_deg - start_deg) / 3))
+        prev = None
+        for i in range(steps + 1):
+            a = math.radians(start_deg + (end_deg - start_deg) * i / steps)
+            p = (cx + rx * math.cos(a), cy + ry * math.sin(a))
+            if prev is not None:
+                self.line(prev[0], prev[1], p[0], p[1], width, color)
+            prev = p
 
 
-def draw_cake(c):
-    # plate
-    c.ellipse([596, 824, 1006, 906], PLATE, INK, 6)
-    c.ellipse([640, 840, 962, 892], (238, 232, 222))
-    # bottom tier, then top tier
-    c.rrect([636, 640, 966, 852], 34, CAKE_DARK, INK, 7)
-    c.rrect([676, 492, 926, 668], 30, CAKE_LIGHT, INK, 7)
-    # frosting drips down the top tier's front
-    for x, length in [(712, 52), (778, 78), (852, 46), (902, 66)]:
-        c.rrect([x - 17, 540, x + 17, 540 + length], 17, CAKE_TOP)
+def draw():
+    c = Canvas()
+
+    # --- room: warm wall gradient, teal table -------------------------
+    for sy in range(0, 752 * SS):
+        t = (sy / SS) / 752
+        c.span(sy, 0, SW - 1, lerp(WALL_TOP, WALL_BOT, t))
+    c.rect(0, 752, W, 800, TABLE_TOP)
+    c.rect(0, 800, W, H, TABLE_FRONT)
+    c.rect(0, 796, W, 802, TABLE_LINE)
+
+    # --- party bunting across the top ---------------------------------
+    def string_y(x):
+        return 26 + 62 * math.sin(math.pi * x / W)
+    prev = None
+    for x in range(0, W + 1, 16):
+        p = (x, string_y(x))
+        if prev:
+            c.line(prev[0], prev[1], p[0], p[1], 4, INK)
+        prev = p
+    for i in range(8):
+        x0 = 18 + i * 126
+        x1 = x0 + 104
+        xm = (x0 + x1) / 2
+        c.outlined_polygon(
+            [(x0, string_y(x0)), (x1, string_y(x1)),
+             (xm, string_y(xm) + 92)],
+            BUNTING[i % len(BUNTING)], width=4)
+
+    # --- the cake (drawn before the cat's raised paw) ------------------
+    # candles behind the top tier
+    for cx in (706, 902):
+        c.outlined_rrect(cx - 11, 352, cx + 11, 508, 6, WHITE, width=4)
+        for k in range(4):
+            c.line(cx - 10, 392 + k * 32, cx + 10, 376 + k * 32,
+                   7, FROSTING)
+        c.outlined_polygon([(cx - 15, 344), (cx + 15, 344), (cx, 292)],
+                           FLAME, width=4)
+        c.ellipse(cx, 330, 6, 9, WHITE)
+    # plate, then the two tiers
+    c.outlined_ellipse(802, 866, 196, 34, PLATE)
+    c.outlined_rrect(642, 642, 962, 850, 30, CAKE_DARK)
+    c.outlined_rrect(678, 508, 926, 660, 26, CAKE_LIGHT)
+    # icing drips down the top tier
+    for dx, dl in ((706, 58), (762, 84), (838, 66), (892, 52)):
+        c.rrect(dx, 520, dx + 34, 520 + dl, 17, CAKE_TOP)
     # sprinkles on the bottom tier
-    sprinkle_colours = [WHITE, FLAME, TABLE_TOP, (150, 120, 220)]
-    spots = [(690, 712), (756, 772), (824, 706), (892, 778), (726, 812),
-             (858, 822), (918, 716), (660, 786), (792, 742), (934, 800)]
-    for i, (x, y) in enumerate(spots):
-        ang = 0.7 * i
-        c.line([(x - 13 * math.cos(ang), y - 13 * math.sin(ang)),
-                (x + 13 * math.cos(ang), y + 13 * math.sin(ang))],
-               sprinkle_colours[i % 4], 9)
-    # top surface of the cake
-    c.ellipse([676, 438, 926, 556], CAKE_TOP, INK, 7)
-    # THE EVIDENCE: a paw-shaped scoop taken out of the top.
-    # A pale rim (torn frosting) offset up-left, crumb-brown inside.
-    paw_print(c, 796, 502, 1.08, WHITE)
-    paw_print(c, 801, 508, 1.08, CRUMB, INK)
-    # candles behind the scoop; the middle one leans, recently disturbed
-    for x, lean in [(704, 0), (898, 14)]:
-        top = 356
-        c.line([(x, 470), (x + lean, top)], WHITE, 26)
-        c.line([(x, 470), (x + lean, top)], INK, 3)
-        for k in range(3):
-            t = 0.22 + 0.26 * k
-            cx, cy = x + lean * t, 470 + (top - 470) * t
-            c.line([(cx - 12, cy + 8), (cx + 12, cy - 8)], FROSTING, 8)
-        fx, fy = x + lean, top - 26
-        c.polygon([(fx, fy - 34), (fx + 17, fy + 8), (fx, fy + 20),
-                   (fx - 17, fy + 8)], FLAME, INK, 4)
-        c.circle(fx, fy + 4, 7, (255, 240, 190))
+    sprinkles = [(690, 706, WHITE), (742, 762, FLAME), (716, 806, WHITE),
+                 (826, 700, (46, 160, 160)), (868, 748, WHITE),
+                 (800, 796, (150, 120, 220)), (918, 716, (46, 160, 160)),
+                 (930, 800, FLAME), (664, 778, (150, 120, 220))]
+    for i, (sx, sy, col) in enumerate(sprinkles):
+        a = math.radians(28 * i + 15)
+        c.line(sx, sy, sx + 26 * math.cos(a), sy + 26 * math.sin(a), 9, col)
+    # cake top, with the paw-shaped scoop taken out of it
+    c.outlined_ellipse(802, 508, 124, 46, CAKE_TOP)
+    for tx, ty, tr in ((734, 448, 24), (778, 430, 27), (824, 430, 27),
+                       (866, 448, 24)):
+        c.outlined_ellipse(tx, ty, tr, tr, CRUMB, width=4)
+    c.outlined_ellipse(800, 506, 56, 40, CRUMB, width=4)
+    # stray frosting blobs by the plate
+    c.outlined_ellipse(636, 872, 17, 15, FROSTING, width=4)
+    c.outlined_ellipse(590, 888, 12, 11, FROSTING, width=4)
 
-
-def draw_cat(c):
-    cx = 352  # cat centre line
-    # tail curled around the base, tip resting in front
-    c.arc([96, 700, 560, 940], 8, 196, FUR, 54)
-    for ang in (38, 66, 94):
-        x = cx - 24 + 232 * math.cos(math.radians(180 - ang))
-        y = 820 - 120 * math.sin(math.radians(ang)) + 60
-        c.line([(x - 16, y - 18), (x + 10, y + 16)], FUR_DARK, 13)
-    # sitting body: wide haunches, upright chest
-    c.ellipse([150, 540, 560, 902], FUR, INK, 7)
-    c.ellipse([252, 596, 458, 884], FUR_LIGHT)
-    # haunch stripes
-    for side in (-1, 1):
-        for k in range(3):
-            x = cx + side * (168 - 12 * k)
-            y = 700 + 44 * k
-            c.line([(x, y), (x - side * 44, y + 22)], FUR_DARK, 14)
-    # the neat front paw, planted innocently on the table
-    c.rrect([236, 742, 322, 884], 40, FUR, INK, 7)
-    c.ellipse([232, 838, 326, 896], FUR_LIGHT, INK, 6)
-    for dx in (-18, 14):
-        c.line([(279 + dx, 856), (279 + dx, 884)], INK, 5)
-    # hind paw peeking out at the base, toes neat
-    c.ellipse([420, 828, 548, 898], FUR_LIGHT, INK, 6)
-    for dx in (-24, 8):
-        c.line([(484 + dx, 848), (484 + dx, 880)], INK, 5)
-    # raised arm, waving -- the paw at its end is the whole joke
-    c.line([(486, 640), (566, 520), (606, 446)], FUR, 76)
+    # --- the cat --------------------------------------------------------
+    # tail sweeping round the front
+    c.arc(330, 790, 238, 118, 18, 168, 52, INK)
+    c.arc(330, 790, 238, 118, 18, 168, 40, FUR)
+    c.line(112, 806, 140, 842, 13, FUR_DARK)
     # ears (behind the head)
-    for side in (-1, 1):
-        ex = cx + side * 138
-        c.polygon([(ex - 78, 318), (ex + side * 26, 128), (ex + 84, 292)],
-                  FUR, INK, 7)
-        c.polygon([(ex - 34, 292), (ex + side * 16, 188), (ex + 44, 278)],
-                  EAR_INNER)
+    c.outlined_polygon([(196, 300), (196, 118), (316, 232)], FUR)
+    c.outlined_polygon([(514, 300), (514, 118), (394, 232)], FUR)
+    c.polygon([(222, 272), (224, 172), (288, 234)], EAR_INNER)
+    c.polygon([(488, 272), (486, 172), (422, 234)], EAR_INNER)
+    # body and cream belly
+    c.outlined_ellipse(355, 696, 206, 198, FUR)
+    c.ellipse(355, 730, 104, 142, FUR_LIGHT)
+    for sx, sy in ((196, 700), (206, 752), (216, 800),
+                   (486, 700), (476, 752), (466, 800)):
+        c.line(sx, sy, sx + (34 if sx < 355 else -34), sy + 16,
+               13, FUR_DARK)
+    # raised arm, waving -- the paw at its end is the whole joke
+    c.line(478, 620, 588, 452, 96, INK)
+    c.line(478, 620, 588, 452, 84, FUR)
     # head
-    c.circle(cx, 392, 192, FUR, INK, 7)
-    # forehead stripes
-    for dx, tilt in [(-64, -14), (0, 0), (64, 14)]:
-        c.line([(cx + dx, 216), (cx + dx + tilt, 278)], FUR_DARK, 16)
-    # cheek stripes
-    for side in (-1, 1):
-        for k in range(2):
-            y = 430 + 42 * k
-            c.line([(cx + side * 188, y), (cx + side * 132, y + 12)],
-                   FUR_DARK, 13)
-    # muzzle
-    c.ellipse([cx - 108, 442, cx + 108, 566], FUR_LIGHT)
-    # wide, blameless eyes looking straight at the viewer
-    for side in (-1, 1):
-        ex = cx + side * 84
-        c.ellipse([ex - 40, 336, ex + 40, 438], WHITE, INK, 6)
-        c.circle(ex, 392, 27, EYE)
-        c.circle(ex - 10, 378, 10, WHITE)
-        c.circle(ex + 12, 404, 5, WHITE)
-        # raised innocent brows
-        c.arc([ex - 46, 286, ex + 46, 352], 200, 340, INK, 8)
-    # nose and a tiny, composed mouth
-    c.polygon([(cx - 20, 472), (cx + 20, 472), (cx, 496)], NOSE, INK, 4)
-    c.arc([cx - 44, 478, cx, 524], 20, 160, INK, 6)
-    c.arc([cx, 478, cx + 44, 524], 20, 160, INK, 6)
-    # blush: butter wouldn't melt
-    for side in (-1, 1):
-        c.ellipse([cx + side * 118 - 34, 462, cx + side * 118 + 34, 506],
-                  BLUSH + (170,))
-    # one small frosting smudge on the chin -- same clue, second tell
-    c.circle(cx + 58, 532, 15, FROSTING, INK, 4)
-    c.circle(cx + 76, 544, 9, FROSTING)
+    c.outlined_ellipse(355, 392, 196, 182, FUR)
+    for sx in (282, 355, 428):                    # forehead stripes
+        c.line(sx, 226, sx, 272, 15, FUR_DARK)
+    for sx, sy, ex in ((168, 442, 214, ), (542, 442, 496)):
+        c.line(sx, sy, ex, sy + 10, 13, FUR_DARK)
+    # blameless wide eyes, looking straight at the viewer
+    for ex in (276, 434):
+        c.outlined_ellipse(ex, 386, 42, 52, WHITE)
+        c.ellipse(ex, 394, 30, 40, EYE)
+        c.ellipse(ex - 11, 376, 11, 13, WHITE)
+        c.ellipse(ex + 13, 410, 6, 7, WHITE)
+        c.arc(ex, 330, 44, 30, 205, 335, 8, INK)  # raised innocent brows
+    # muzzle, nose, prim little mouth
+    c.ellipse(355, 496, 112, 66, FUR_LIGHT)
+    c.ellipse(222, 486, 30, 20, BLUSH)
+    c.ellipse(488, 486, 30, 20, BLUSH)
+    c.outlined_polygon([(334, 470), (376, 470), (355, 494)], NOSE, width=4)
+    c.arc(332, 492, 24, 18, 15, 165, 6, INK)
+    c.arc(378, 492, 24, 18, 15, 165, 6, INK)
     # whiskers
-    for side in (-1, 1):
-        for dy, tilt in [(-16, -14), (6, 0), (28, 14)]:
-            c.line([(cx + side * 92, 492 + dy),
-                    (cx + side * 226, 492 + dy + tilt)], INK, 5)
-    # THE PAW: raised in a wave, coated in the cake's pink frosting,
-    # toe beans showing, one drip about to fall.
-    px, py = 614, 404
-    c.circle(px, py, 76, FROSTING, INK, 7)
-    for dx, dy, r in [(-46, -44, 21), (-15, -62, 23),
-                      (18, -62, 23), (48, -42, 21)]:
-        c.circle(px + dx, py + dy, r, FROSTING_DARK, INK, 5)
-    c.ellipse([px - 34, py - 6, px + 34, py + 52], FROSTING_DARK, INK, 5)
-    c.ellipse([px - 16, py + 52, px + 20, py + 118], FROSTING, INK, 5)
-    c.circle(px + 2, py + 142, 13, FROSTING, INK, 5)
-    # a short trail of frosting blobs on the table, cake to cat
-    for x, y, r in [(640, 858, 17), (592, 876, 13), (548, 862, 10)]:
-        c.circle(x, y, r, FROSTING, INK, 4)
+    for wy, tilt in ((468, -8), (494, 0), (520, 10)):
+        c.line(258, wy, 128, wy + tilt, 5, INK)
+        c.line(452, wy, 582, wy + tilt, 5, INK)
+    # ...and one smear of frosting on the cheek, just in case
+    c.outlined_ellipse(414, 528, 15, 14, FROSTING, width=4)
+    c.ellipse(436, 542, 9, 8, FROSTING)
+    # front legs and neat socks
+    c.outlined_rrect(238, 748, 318, 866, 36, FUR)
+    c.outlined_ellipse(278, 866, 48, 28, FUR_LIGHT)
+    c.outlined_ellipse(470, 866, 52, 28, FUR_LIGHT)
+    for tx in (262, 292, 452, 484):
+        c.line(tx, 852, tx, 880, 5, INK)
+    c.ellipse(528, 872, 9, 8, FROSTING)
+
+    # --- the incriminating paw, coated in pink frosting ----------------
+    c.outlined_ellipse(614, 402, 74, 80, FROSTING)
+    for tx, ty, tr in ((562, 346, 23), (600, 330, 26), (640, 330, 26),
+                       (674, 348, 22)):
+        c.outlined_ellipse(tx, ty, tr, tr, FROSTING_DARK, width=4)
+    c.outlined_ellipse(616, 424, 34, 30, FROSTING_DARK, width=4)
+    # a drip falling off it, mid-wave
+    c.outlined_ellipse(620, 500, 15, 26, FROSTING, width=4)
+    c.outlined_ellipse(620, 552, 11, 11, FROSTING, width=4)
+
+    return c.buf
+
+
+def downscale(buf):
+    """Box-downscale the SS-supersampled buffer to 1024x1024 RGB rows."""
+    rows = []
+    stride = SW * 3
+    for y in range(H):
+        top = (2 * y) * stride
+        bot = top + stride
+        row = bytearray(W * 3)
+        for x in range(W):
+            i = x * 6
+            o = x * 3
+            for ch in range(3):
+                row[o + ch] = (buf[top + i + ch] + buf[top + i + 3 + ch] +
+                               buf[bot + i + ch] + buf[bot + i + 3 + ch] +
+                               2) // 4
+        rows.append(bytes(row))
+    return rows
+
+
+def write_png(path, rows):
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data +
+                struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    raw = b"".join(b"\x00" + row for row in rows)
+    png = (b"\x89PNG\r\n\x1a\n" +
+           chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(raw, 9)) +
+           chunk(b"IEND", b""))
+    out_dir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(out_dir, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(png)
 
 
 def main():
-    c = Canvas()
-    draw_background(c)
-    draw_cake(c)
-    draw_cat(c)
-    img = c.img.resize((W, H), Image.LANCZOS)
-    out_dir = os.path.dirname(os.path.abspath(OUT))
-    os.makedirs(out_dir, exist_ok=True)
-    img.save(OUT, "PNG", optimize=True)
+    write_png(OUT, downscale(draw()))
 
 
 if __name__ == "__main__":
